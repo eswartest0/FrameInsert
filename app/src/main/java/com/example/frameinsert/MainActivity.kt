@@ -26,6 +26,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
@@ -33,7 +34,6 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
-import com.google.common.collect.ImmutableList
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
@@ -112,7 +112,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val edited = EditedMediaItem.Builder(MediaItem.fromUri(video))
-            .setEffects(Effects(listOf(), listOf(OverlayEffect(ImmutableList.of(overlay)))))
+            .setEffects(Effects(listOf(), listOf(OverlayEffect(listOf<TextureOverlay>(overlay)))))
             .build()
 
         val outFile = File(cacheDir, "output.mp4")
