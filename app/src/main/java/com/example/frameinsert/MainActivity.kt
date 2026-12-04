@@ -1,0 +1,197 @@
+package com.example.frameinsert
+
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.view.Gravity
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.OverlayEffect
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import com.google.common.collect.ImmutableList
+import java.io.File
+
+class MainActivity : AppCompatActivity() {
+
+    // Show the image on 1 frame out of every FRAME_GROUP frames (the last one).
+    private val FRAME_GROUP = 24
+
+    private var videoUri: Uri? = null
+    private var imageUri: Uri? = null
+    private lateinit var status: TextView
+    private lateinit var processBtn: Button
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val pickVideo = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) { videoUri = uri; status.text = "Video selected"; updateButton() }
+    }
+    private val pickImage = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) { imageUri = uri; status.text = "Image selected"; updateButton() }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(48, 48, 48, 48)
+        }
+        val videoBtn = Button(this).apply { text = "1. Pick video" }
+        val imageBtn = Button(this).apply { text = "2. Pick image" }
+        processBtn = Button(this).apply { text = "3. Create video"; isEnabled = false }
+        status = TextView(this).apply { text = "Pick a video and an image"; textSize = 16f; setPadding(0, 40, 0, 0) }
+
+        layout.addView(videoBtn); layout.addView(imageBtn); layout.addView(processBtn); layout.addView(status)
+        setContentView(layout)
+
+        videoBtn.setOnClickListener {
+            pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+        }
+        imageBtn.setOnClickListener {
+            pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+        processBtn.setOnClickListener { process() }
+    }
+
+    private fun updateButton() {
+        processBtn.isEnabled = videoUri != null && imageUri != null
+    }
+
+    private fun process() {
+        val video = videoUri ?: return
+        val image = imageUri ?: return
+        processBtn.isEnabled = false
+        status.text = "Preparing..."
+
+        // 1. Read video size (as displayed) and frame rate.
+        val mmr = MediaMetadataRetriever()
+        mmr.setDataSource(this, video)
+        var w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1280
+        var h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 720
+        val rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        mmr.release()
+        if (rotation == 90 || rotation == 270) { val t = w; w = h; h = t }
+        val fps = readFrameRate(video)
+
+        // 2. Make a full-frame version of the image (fit inside, black bars) and a transparent frame.
+        val imageFrame = makeFullFrame(image, w, h)
+        val emptyFrame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) // fully transparent
+
+        // 3. Overlay that is visible only on the last frame of each group of 24.
+        val overlay = object : BitmapOverlay() {
+            override fun getBitmap(presentationTimeUs: Long): Bitmap {
+                val frameIndex = Math.round(presentationTimeUs * fps / 1_000_000.0)
+                return if (frameIndex % FRAME_GROUP == (FRAME_GROUP - 1).toLong()) imageFrame else emptyFrame
+            }
+        }
+
+        val edited = EditedMediaItem.Builder(MediaItem.fromUri(video))
+            .setEffects(Effects(listOf(), listOf(OverlayEffect(ImmutableList.of(overlay)))))
+            .build()
+
+        val outFile = File(cacheDir, "output.mp4")
+        if (outFile.exists()) outFile.delete()
+
+        val transformer = Transformer.Builder(this)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .addListener(object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                    handler.removeCallbacksAndMessages(null)
+                    saveToGallery(outFile)
+                    status.text = "Done! Saved to Movies/FrameInsert in your gallery."
+                    processBtn.isEnabled = true
+                }
+                override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                    handler.removeCallbacksAndMessages(null)
+                    status.text = "Error: ${exportException.message}"
+                    processBtn.isEnabled = true
+                }
+            })
+            .build()
+
+        transformer.start(edited, outFile.absolutePath)
+
+        // Show progress.
+        val holder = ProgressHolder()
+        handler.post(object : Runnable {
+            override fun run() {
+                if (transformer.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                    status.text = "Processing... ${holder.progress}%"
+                }
+                handler.postDelayed(this, 500)
+            }
+        })
+    }
+
+    private fun readFrameRate(uri: Uri): Double {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(this, uri, null)
+            for (i in 0 until ex.trackCount) {
+                val f = ex.getTrackFormat(i)
+                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true &&
+                    f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    return try { f.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                    catch (e: Exception) { f.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                }
+            }
+        } catch (_: Exception) {
+        } finally { ex.release() }
+        return 30.0
+    }
+
+    private fun makeFullFrame(uri: Uri, w: Int, h: Int): Bitmap {
+        val src = contentResolver.openInputStream(uri).use { BitmapFactory.decodeStream(it) }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.BLACK)
+        val scale = minOf(w.toFloat() / src.width, h.toFloat() / src.height)
+        val dw = (src.width * scale).toInt()
+        val dh = (src.height * scale).toInt()
+        val left = (w - dw) / 2
+        val top = (h - dh) / 2
+        canvas.drawBitmap(src, null, Rect(left, top, left + dw, top + dh), Paint(Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
+    private fun saveToGallery(file: File) {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "frameinsert_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/FrameInsert")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+        values.clear()
+        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        contentResolver.update(uri, values, null, null)
+        file.delete()
+    }
+}
