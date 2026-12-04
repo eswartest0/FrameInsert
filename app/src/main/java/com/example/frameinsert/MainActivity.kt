@@ -38,9 +38,6 @@ import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
-    // Show the image on 1 frame out of every FRAME_GROUP frames (the last one).
-    private val FRAME_GROUP = 24
-
     private var videoUri: Uri? = null
     private var imageUri: Uri? = null
     private lateinit var status: TextView
@@ -97,17 +94,18 @@ class MainActivity : AppCompatActivity() {
         val rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
         mmr.release()
         if (rotation == 90 || rotation == 270) { val t = w; w = h; h = t }
-        val fps = readFrameRate(video)
+        val times = readVideoTimes(video)
+        // The last frame starts at (lastPts - firstPts). Anything at or after this point is the last frame.
+        val lastFrameStartUs = times.lastPtsUs - times.firstPtsUs - (times.frameDurationUs / 2)
 
         // 2. Make a full-frame version of the image (fit inside, black bars) and a transparent frame.
         val imageFrame = makeFullFrame(image, w, h)
         val emptyFrame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) // fully transparent
 
-        // 3. Overlay that is visible only on the last frame of each group of 24.
+        // 3. Overlay that is visible ONLY on the very last frame of the video.
         val overlay = object : BitmapOverlay() {
             override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                val frameIndex = Math.round(presentationTimeUs * fps / 1_000_000.0)
-                return if (frameIndex % FRAME_GROUP == (FRAME_GROUP - 1).toLong()) imageFrame else emptyFrame
+                return if (presentationTimeUs >= lastFrameStartUs) imageFrame else emptyFrame
             }
         }
 
@@ -149,21 +147,40 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun readFrameRate(uri: Uri): Double {
+    class VideoTimes(val firstPtsUs: Long, val lastPtsUs: Long, val frameDurationUs: Long)
+
+    // Finds the exact timestamp of the first and last video frames.
+    private fun readVideoTimes(uri: Uri): VideoTimes {
         val ex = MediaExtractor()
         try {
             ex.setDataSource(this, uri, null)
             for (i in 0 until ex.trackCount) {
                 val f = ex.getTrackFormat(i)
-                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true &&
-                    f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                    return try { f.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("video/") != true) continue
+
+                var fps = 30.0
+                if (f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    fps = try { f.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
                     catch (e: Exception) { f.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }
                 }
+                val durationUs = if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) else Long.MAX_VALUE / 2
+
+                ex.selectTrack(i)
+                ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val first = maxOf(0L, ex.sampleTime)
+
+                // Jump to the last keyframe and read every frame after it to find the last one.
+                ex.seekTo(durationUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                var last = 0L
+                while (ex.sampleTime >= 0) {
+                    if (ex.sampleTime > last) last = ex.sampleTime
+                    ex.advance()
+                }
+                return VideoTimes(first, last, (1_000_000 / fps).toLong())
             }
         } catch (_: Exception) {
         } finally { ex.release() }
-        return 30.0
+        return VideoTimes(0, Long.MAX_VALUE / 2, 33_333)
     }
 
     private fun makeFullFrame(uri: Uri, w: Int, h: Int): Bitmap {
